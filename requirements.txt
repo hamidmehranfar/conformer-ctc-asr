@@ -1,0 +1,9 @@
+# Install torch/torchaudio as a matched pair for your CUDA runtime first.
+# Install k2 from the icefall installation instructions (must match torch/CUDA).
+lhotse>=1.30.0,<2.0
+sentencepiece>=0.1.96
+numpy>=1.24
+pandas>=2.0
+soundfile>=0.12
+jiwer>=3.0
+tensorboard>=2.14
