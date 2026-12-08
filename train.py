@@ -34,6 +34,18 @@ def get_args() -> argparse.Namespace:
         description="Train an icefall Conformer-CTC recipe on Persian Common Voice using Lhotse.",
     )
     parser.add_argument("--manifest-dir", type=Path, default=Path("data/manifests"))
+    parser.add_argument(
+        "--train-split",
+        type=str,
+        default="validated",
+        help="Manifest split name to use for training (e.g. validated or train).",
+    )
+    parser.add_argument(
+        "--valid-split",
+        type=str,
+        default="dev",
+        help="Manifest split name to use for validation (e.g. dev).",
+    )
     parser.add_argument("--lang-dir", type=Path, default=Path("data/lang_bpe_1024"))
     parser.add_argument("--exp-dir", type=Path, default=Path("conformer_ctc/exp"))
     parser.add_argument("--num-epochs", type=int, default=20)
@@ -361,6 +373,8 @@ def read_selected_ids(path: Path) -> set[str]:
 
 def main() -> None:
     args = get_args()
+    if not args.train_split.strip() or not args.valid_split.strip():
+        raise ValueError("train-split and valid-split must be non-empty")
     if args.num_epochs < 1 or args.start_epoch < 0:
         raise ValueError("num-epochs must be >= 1 and start-epoch must be >= 0")
     if args.sampling_rate <= 0:
@@ -413,9 +427,9 @@ def main() -> None:
         logging.basicConfig(level=logging.WARNING)
 
     # Validate required Lhotse manifests and tokenizer artifacts.
-    train_cuts_path = args.manifest_dir / "cuts_train.jsonl.gz"
-    valid_cuts_path = args.manifest_dir / "cuts_dev.jsonl.gz"
-    metadata_path = args.manifest_dir / "metadata_train.tsv"
+    train_cuts_path = args.manifest_dir / f"cuts_{args.train_split}.jsonl.gz"
+    valid_cuts_path = args.manifest_dir / f"cuts_{args.valid_split}.jsonl.gz"
+    metadata_path = args.manifest_dir / f"metadata_{args.train_split}.tsv"
     for path in (
         train_cuts_path,
         valid_cuts_path,
@@ -426,6 +440,15 @@ def main() -> None:
         if not path.is_file():
             raise FileNotFoundError(path)
 
+    if is_main_process(rank):
+        logging.info(
+            "Using splits: train_split=%s (%s), valid_split=%s (%s)",
+            args.train_split,
+            train_cuts_path,
+            args.valid_split,
+            valid_cuts_path,
+        )
+
     sp = SentencePieceProcessor(model_file=str(args.lang_dir / "bpe.model"))
     if sp.piece_to_id("<blk>") != 0 or sp.piece_to_id("<sos/eos>") != 1:
         raise RuntimeError("Expected icefall BPE IDs: <blk>=0 and <sos/eos>=1")
@@ -434,7 +457,9 @@ def main() -> None:
     valid_cuts = load_manifest_lazy(valid_cuts_path)
     metadata = pd.read_csv(metadata_path, sep="\t", keep_default_na=False)
     if "cut_id" not in metadata or "duration_s" not in metadata:
-        raise ValueError("metadata_train.tsv must contain cut_id and duration_s")
+        raise ValueError(
+            f"metadata_{args.train_split}.tsv must contain cut_id and duration_s"
+        )
     if "sampling_rate" in metadata:
         observed_rates = set(
             pd.to_numeric(metadata["sampling_rate"], errors="raise")
@@ -443,11 +468,11 @@ def main() -> None:
         )
         if observed_rates != {args.sampling_rate}:
             raise ValueError(
-                f"Prepared TRAIN sampling rates {sorted(observed_rates)} do not match "
+                f"Prepared {args.train_split} sampling rates {sorted(observed_rates)} do not match "
                 f"--sampling-rate={args.sampling_rate}; re-run prepare_commonvoice.py with the same rate."
             )
 
-    # 1) Duration-based filtering (TRAIN only).
+    # 1) Duration-based filtering (TRAIN split only).
     original_train_rows = len(metadata)
     durations = pd.to_numeric(metadata["duration_s"], errors="raise")
     eligible = pd.Series(True, index=metadata.index)
@@ -457,11 +482,13 @@ def main() -> None:
         eligible &= durations <= args.max_sample_duration
     metadata = metadata.loc[eligible].reset_index(drop=True)
     if metadata.empty:
-        raise RuntimeError("No TRAIN samples remain after duration filtering")
+        raise RuntimeError(
+            f"No {args.train_split} samples remain after duration filtering"
+        )
     duration_eligible_ids = set(metadata["cut_id"].astype(str).tolist())
     duration_filtered_count = original_train_rows - len(metadata)
 
-    # 2) CTC length-feasibility filtering (TRAIN only): drop cuts where T_out < L + R.
+    # 2) CTC length-feasibility filtering (TRAIN split only): drop cuts where T_out < L + R.
     feasible_cut_ids: set[str] = set()
     for cut in train_cuts:
         if cut.id in duration_eligible_ids and is_ctc_feasible(
@@ -474,12 +501,15 @@ def main() -> None:
         metadata["cut_id"].astype(str).isin(feasible_cut_ids)
     ].reset_index(drop=True)
     if metadata.empty:
-        raise RuntimeError("No TRAIN samples remain after CTC feasibility filtering")
+        raise RuntimeError(
+            f"No {args.train_split} samples remain after CTC feasibility filtering"
+        )
     train_cuts = train_cuts.filter(lambda cut: cut.id in feasible_cut_ids)
 
     if is_main_process(rank):
         logging.info(
-            "TRAIN filtering: original=%d, duration_dropped=%d, ctc_infeasible_dropped=%d, kept=%d",
+            "TRAIN (%s) filtering: original=%d, duration_dropped=%d, ctc_infeasible_dropped=%d, kept=%d",
+            args.train_split,
             original_train_rows,
             duration_filtered_count,
             ctc_infeasible_count,
@@ -495,8 +525,8 @@ def main() -> None:
         if unknown_ids:
             sample = sorted(unknown_ids)[:5]
             raise ValueError(
-                f"Selection file contains {len(unknown_ids)} cut IDs absent from eligible TRAIN samples; "
-                f"examples: {sample}"
+                f"Selection file contains {len(unknown_ids)} cut IDs absent from eligible "
+                f"{args.train_split} samples; examples: {sample}"
             )
 
     data_module = CommonVoiceAsrDataModule(
@@ -617,8 +647,9 @@ def main() -> None:
                 "\n".join(sorted(selected_ids)) + "\n", encoding="utf-8"
             )
             logging.info(
-                "Epoch %d: selected %d / %d training samples",
+                "Epoch %d (%s): selected %d / %d training samples",
                 epoch,
+                args.train_split,
                 len(selected_ids),
                 len(metadata),
             )
@@ -684,6 +715,8 @@ def main() -> None:
         record = {
             "epoch": epoch,
             "global_step": global_step,
+            "train_split": args.train_split,
+            "valid_split": args.valid_split,
             "train_loss_per_frame": train_loss_per_frame,
             "valid_loss_per_frame": valid_loss,
             "skipped_train_utterances": int(train_stats[2].item()),
@@ -739,6 +772,8 @@ def main() -> None:
         with open(args.exp_dir / "summary.json", "w", encoding="utf-8") as f:
             json.dump(
                 {
+                    "train_split": args.train_split,
+                    "valid_split": args.valid_split,
                     "best_valid_loss_per_frame": best_valid_loss,
                     "num_epochs": args.num_epochs,
                 },
