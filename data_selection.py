@@ -20,7 +20,7 @@ def select_indices(
         raise ValueError("fraction must be in (0, 1]")
     n = len(df)
     if n == 0:
-        raise ValueError("Cannot select from an empty TRAIN metadata table")
+        raise ValueError("Cannot select from an empty metadata table")
     k = n if fraction == 1 else max(1, int(round(n * fraction)))
     if strategy == "none":
         return np.arange(n, dtype=np.int64)
@@ -40,7 +40,9 @@ def select_indices(
     if length_mode != "balanced":
         raise ValueError("length_mode must be shortest, longest, or balanced")
 
-    buckets = [rng.permutation(x) for x in np.array_split(order, min(10, n, k)) if len(x)]
+    buckets = [
+        rng.permutation(x) for x in np.array_split(order, min(10, n, k)) if len(x)
+    ]
     selected: list[int] = []
     cursors = [0] * len(buckets)
     offset = int(rng.integers(len(buckets)))
@@ -59,28 +61,62 @@ def select_indices(
     return np.sort(np.asarray(selected, dtype=np.int64))
 
 
-def select_sample_ids(df: pd.DataFrame, strategy: str, fraction: float, seed: int, epoch: int, length_mode: str) -> list[str]:
+def select_sample_ids(
+    df: pd.DataFrame,
+    strategy: str,
+    fraction: float,
+    seed: int,
+    epoch: int,
+    length_mode: str,
+) -> list[str]:
     indices = select_indices(df, strategy, fraction, seed, epoch, length_mode)
     id_column = "cut_id" if "cut_id" in df.columns else "sample_id"
     return df.iloc[indices][id_column].astype(str).tolist()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Select a Common Voice TRAIN subset and write a Lhotse CutSet manifest.")
+    parser = argparse.ArgumentParser(
+        description="Select a Common Voice subset and write a Lhotse CutSet manifest."
+    )
     parser.add_argument("--manifest-dir", type=Path, default=Path("data/manifests"))
+    parser.add_argument(
+        "--split",
+        type=str,
+        default="validated",
+        help="Manifest split name to select from (e.g. validated or train).",
+    )
     parser.add_argument("--strategy", choices=("random", "audio_length"), required=True)
     parser.add_argument("--fraction", type=float, default=0.5)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--length-mode", choices=("shortest", "longest", "balanced"), default="balanced")
-    parser.add_argument("--min-duration", type=float, default=0.0, help="Optional TRAIN-only sample duration filter.")
-    parser.add_argument("--max-duration", type=float, default=0.0, help="Optional TRAIN-only sample duration filter; 0 disables it.")
+    parser.add_argument(
+        "--length-mode", choices=("shortest", "longest", "balanced"), default="balanced"
+    )
+    parser.add_argument(
+        "--min-duration",
+        type=float,
+        default=0.0,
+        help="Optional sample duration filter.",
+    )
+    parser.add_argument(
+        "--max-duration",
+        type=float,
+        default=0.0,
+        help="Optional sample duration filter; 0 disables it.",
+    )
     parser.add_argument("--epoch", type=int, default=0)
     parser.add_argument("--output-cuts", type=Path, required=True)
     parser.add_argument("--output-ids", type=Path, default=None)
     args = parser.parse_args()
 
-    metadata_path = args.manifest_dir / "metadata_train.tsv"
-    cuts_path = args.manifest_dir / "cuts_train.jsonl.gz"
+    if not args.split.strip():
+        raise ValueError("split must be non-empty")
+    metadata_path = args.manifest_dir / f"metadata_{args.split}.tsv"
+    cuts_path = args.manifest_dir / f"cuts_{args.split}.jsonl.gz"
+    if not metadata_path.is_file():
+        raise FileNotFoundError(metadata_path)
+    if not cuts_path.is_file():
+        raise FileNotFoundError(cuts_path)
+
     df = pd.read_csv(metadata_path, sep="\t", keep_default_na=False)
     if args.min_duration < 0 or args.max_duration < 0:
         raise ValueError("duration thresholds cannot be negative")
@@ -95,8 +131,10 @@ def main() -> None:
         eligible &= durations <= args.max_duration
     df = df.loc[eligible].reset_index(drop=True)
     if df.empty:
-        raise RuntimeError("No TRAIN samples remain after duration filtering")
-    selected_ids = select_sample_ids(df, args.strategy, args.fraction, args.seed, args.epoch, args.length_mode)
+        raise RuntimeError(f"No {args.split} samples remain after duration filtering")
+    selected_ids = select_sample_ids(
+        df, args.strategy, args.fraction, args.seed, args.epoch, args.length_mode
+    )
     selected_set = set(selected_ids)
 
     from lhotse import load_manifest_lazy
@@ -106,10 +144,14 @@ def main() -> None:
     args.output_cuts.parent.mkdir(parents=True, exist_ok=True)
     selected_cuts.to_file(args.output_cuts)
 
-    ids_path = args.output_ids or args.output_cuts.with_suffix(args.output_cuts.suffix + ".ids.txt")
+    ids_path = args.output_ids or args.output_cuts.with_suffix(
+        args.output_cuts.suffix + ".ids.txt"
+    )
     ids_path.parent.mkdir(parents=True, exist_ok=True)
     ids_path.write_text("\n".join(selected_ids) + "\n", encoding="utf-8")
+    id_col = "cut_id" if "cut_id" in df.columns else "sample_id"
     report = {
+        "split": args.split,
         "strategy": args.strategy,
         "fraction": args.fraction,
         "seed": args.seed,
@@ -121,11 +163,21 @@ def main() -> None:
         "min_duration": args.min_duration,
         "max_duration": args.max_duration,
         "selected_samples": len(selected_ids),
-        "selected_hours": round(float(df[df["cut_id" if "cut_id" in df.columns else "sample_id"].astype(str).isin(selected_set)].duration_s.astype(float).sum()) / 3600, 4),
+        "selected_hours": round(
+            float(
+                df[df[id_col].astype(str).isin(selected_set)]
+                .duration_s.astype(float)
+                .sum()
+            )
+            / 3600,
+            4,
+        ),
         "output_cuts": str(args.output_cuts),
         "output_ids": str(ids_path),
     }
-    with open(args.output_cuts.with_suffix(".selection.json"), "w", encoding="utf-8") as f:
+    with open(
+        args.output_cuts.with_suffix(".selection.json"), "w", encoding="utf-8"
+    ) as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
