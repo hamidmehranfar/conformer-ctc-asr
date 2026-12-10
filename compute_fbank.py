@@ -2,36 +2,41 @@
 """Precompute Kaldi-style Fbank features for Lhotse CutSet shards.
 
 Supports two backends via --extractor:
-  - kaldifeat: KaldifeatFbank + compute_and_store_features_batch (GPU/CPU batched)
-  - lhotse:    Lhotse's built-in Kaldi-compatible Fbank (torchaudio backend, no kaldifeat wheel needed)
-  - auto:      uses kaldifeat when available and falls back cleanly to lhotse.Fbank
-
-Each shard is processed and saved independently, then combined into one final
-manifest per split so downstream data selection sees the complete dataset and
-original cut IDs.
+  - kaldifeat: KaldifeatFbank + compute_and_store_features_batch
+  - lhotse:    Lhotse built-in Fbank using spawn-based multiprocessing (avoids PyTorch fork deadlocks)
+  - auto:      uses kaldifeat if installed, otherwise falls back cleanly to lhotse.Fbank
 """
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import json
 import logging
+import multiprocessing as mp
 import os
 import shutil
 import subprocess
 from pathlib import Path
 
-import torch
-
-# Match icefall's feature-extraction settings: prevent nested CPU parallelism.
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
-torch.set_num_threads(1)
-try:
-    torch.set_num_interop_threads(1)
-except RuntimeError:
-    # This can happen when another library initialized the inter-op pool first.
-    pass
+
+
+def _worker_init(duration_mismatch_tolerance: float) -> None:
+    """Cleanly initialize each spawned worker without inherited PyTorch/OpenMP locks."""
+    os.environ["OMP_NUM_THREADS"] = "1"
+    os.environ["MKL_NUM_THREADS"] = "1"
+    os.environ["LHOTSE_AUDIO_DURATION_MISMATCH_TOLERANCE"] = str(
+        duration_mismatch_tolerance
+    )
+
+    import torch
+    from lhotse import set_audio_duration_mismatch_tolerance, set_caching_enabled
+
+    torch.set_num_threads(1)
+    set_audio_duration_mismatch_tolerance(duration_mismatch_tolerance)
+    set_caching_enabled(False)
 
 
 def natural_shard_key(path: Path) -> tuple[str, int]:
@@ -43,7 +48,9 @@ def natural_shard_key(path: Path) -> tuple[str, int]:
     return path.name[: match.start()], int(match.group(1))
 
 
-def resolve_device(name: str) -> torch.device:
+def resolve_device(name: str):
+    import torch
+
     if name == "auto":
         return torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     device = torch.device(name)
@@ -53,14 +60,15 @@ def resolve_device(name: str) -> torch.device:
 
 
 def make_fbank_extractor(
-    backend: str, device: torch.device, num_mel_bins: int
-) -> tuple[object, str]:
-    """Build either KaldifeatFbank or standard Lhotse Fbank extractor."""
+    backend: str, device_name: str, num_mel_bins: int
+) -> tuple[object, str, str]:
+    """Build either KaldifeatFbank or standard Lhotse Fbank without touching CUDA unnecessarily."""
     if backend in ("auto", "kaldifeat"):
         try:
             import kaldifeat  # noqa: F401
             from lhotse import KaldifeatFbank, KaldifeatFbankConfig
 
+            device = resolve_device(device_name)
             config = KaldifeatFbankConfig(device=str(device))
             config.mel_opts.num_bins = int(num_mel_bins)
             config.frame_opts.sampling_rate = 16000
@@ -71,15 +79,14 @@ def make_fbank_extractor(
                     f"Kaldifeat Fbank has {actual_dim} bins, expected {num_mel_bins}."
                 )
             logging.info("Using KaldifeatFbank extractor on device=%s", device)
-            return extractor, "kaldifeat"
+            return extractor, "kaldifeat", str(device)
         except Exception as exc:
             if backend == "kaldifeat":
                 raise RuntimeError(
-                    "Requested --extractor kaldifeat, but KaldifeatFbank could not be initialized. "
-                    "Install a matching kaldifeat wheel or rerun with --extractor lhotse."
+                    "Requested --extractor kaldifeat, but KaldifeatFbank could not be initialized."
                 ) from exc
             logging.warning(
-                "KaldifeatFbank unavailable (%s); falling back to Lhotse built-in Fbank (CPU).",
+                "KaldifeatFbank unavailable (%s); falling back to Lhotse built-in Fbank (CPU, spawn).",
                 exc,
             )
 
@@ -96,10 +103,8 @@ def make_fbank_extractor(
         raise RuntimeError(
             f"Lhotse Fbank has {actual_dim} bins, expected {num_mel_bins}."
         )
-    logging.info(
-        "Using Lhotse built-in Fbank extractor (Kaldi-compatible torchaudio backend)"
-    )
-    return extractor, "lhotse"
+    logging.info("Using Lhotse built-in Fbank extractor (CPU, spawn multiprocessing)")
+    return extractor, "lhotse", "cpu"
 
 
 def run_lhotse_combine(manifests: list[Path], output_manifest: Path) -> None:
@@ -127,7 +132,7 @@ def compute_split(
     batch_duration: float,
     num_workers: int,
     num_mel_bins: int,
-    device: torch.device,
+    device_name: str,
     extractor_backend: str,
     duration_mismatch_tolerance: float,
     overwrite: bool,
@@ -140,6 +145,9 @@ def compute_split(
     )
     from split_cuts import count_jsonl_records, split_manifest, verify_shard_ids
 
+    os.environ["LHOTSE_AUDIO_DURATION_MISMATCH_TOLERANCE"] = str(
+        duration_mismatch_tolerance
+    )
     raw_manifest = manifest_dir / f"cuts_{split}.jsonl.gz"
     if not raw_manifest.is_file():
         raise FileNotFoundError(raw_manifest)
@@ -171,89 +179,109 @@ def compute_split(
         overwrite=overwrite,
     )
 
-    extractor, active_backend = make_fbank_extractor(
-        extractor_backend, device, num_mel_bins
+    extractor, active_backend, active_device = make_fbank_extractor(
+        extractor_backend, device_name, num_mel_bins
     )
     set_audio_duration_mismatch_tolerance(duration_mismatch_tolerance)
     set_caching_enabled(False)
 
+    # Create ONE spawn-based pool for all shards to avoid fork deadlocks and spawn overhead.
+    executor = None
+    if active_backend == "lhotse" and num_workers > 1:
+        mp_ctx = mp.get_context("spawn")
+        executor = ProcessPoolExecutor(
+            max_workers=num_workers,
+            mp_context=mp_ctx,
+            initializer=_worker_init,
+            initargs=(duration_mismatch_tolerance,),
+        )
+
     output_parts: list[Path] = []
-    for index, shard_path in enumerate(shards):
-        part_manifest = (
-            feature_parts_dir / f"cuts_{split}.fbank.part-{index:05d}.jsonl.gz"
-        )
-        part_storage = feature_storage_dir / f"part-{index:05d}"
-
-        if part_manifest.is_file() and not part_storage.exists() and not overwrite:
-            logging.warning(
-                "Feature manifest exists but feature storage is missing; rebuilding %s",
-                part_manifest.name,
+    try:
+        for index, shard_path in enumerate(shards):
+            part_manifest = (
+                feature_parts_dir / f"cuts_{split}.fbank.part-{index:05d}.jsonl.gz"
             )
-            part_manifest.unlink()
-        if not part_manifest.exists() and part_storage.exists() and not overwrite:
-            shutil.rmtree(part_storage)
+            part_storage = feature_storage_dir / f"part-{index:05d}"
 
-        logging.info(
-            "Fbank %s shard %d/%d (%s): %s",
-            split,
-            index + 1,
-            len(shards),
-            active_backend,
-            shard_path.name,
-        )
+            if part_manifest.is_file() and not part_storage.exists() and not overwrite:
+                logging.warning(
+                    "Feature manifest exists but feature storage is missing; rebuilding %s",
+                    part_manifest.name,
+                )
+                part_manifest.unlink()
+            if not part_manifest.exists() and part_storage.exists() and not overwrite:
+                shutil.rmtree(part_storage)
 
-        if active_backend == "kaldifeat":
-            cuts = CutSet.from_file(shard_path)
-            cuts.compute_and_store_features_batch(
-                extractor=extractor,
-                storage_path=str(part_storage.resolve()),
-                manifest_path=part_manifest,
-                num_workers=num_workers,
-                batch_duration=batch_duration,
-                storage_type=LilcomChunkyWriter,
-                overwrite=overwrite,
-                collate=False,
+            logging.info(
+                "Fbank %s shard %d/%d (%s): %s",
+                split,
+                index + 1,
+                len(shards),
+                active_backend,
+                shard_path.name,
             )
-        else:
-            # Skip already-completed shards safely on resume.
-            if part_manifest.is_file() and part_storage.exists() and not overwrite:
-                try:
-                    verify_shard_ids(shard_path, [part_manifest])
-                    logging.info(
-                        "Verified completed shard; skipping: %s", part_manifest.name
-                    )
-                    output_parts.append(part_manifest)
-                    continue
-                except RuntimeError:
-                    logging.warning(
-                        "Incomplete shard manifest detected; recomputing %s",
-                        part_manifest.name,
-                    )
-                    part_manifest.unlink(missing_ok=True)
-                    if part_storage.exists():
-                        shutil.rmtree(part_storage)
 
-            cuts = CutSet.from_file(shard_path)
-            cuts_with_feats = cuts.compute_and_store_features(
-                extractor=extractor,
-                storage_path=str(part_storage.resolve()),
-                num_jobs=max(1, num_workers),
-                storage_type=LilcomChunkyWriter,
-            )
-            tmp_part = part_manifest.with_name(
-                part_manifest.name.replace(".jsonl.gz", ".tmp.jsonl.gz")
-            )
-            tmp_part.unlink(missing_ok=True)
-            cuts_with_feats.to_file(tmp_part)
-            verify_shard_ids(shard_path, [tmp_part])
-            tmp_part.replace(part_manifest)
+            if active_backend == "kaldifeat":
+                cuts = CutSet.from_file(shard_path)
+                cuts.compute_and_store_features_batch(
+                    extractor=extractor,
+                    storage_path=str(part_storage.resolve()),
+                    manifest_path=part_manifest,
+                    num_workers=num_workers,
+                    batch_duration=batch_duration,
+                    storage_type=LilcomChunkyWriter,
+                    overwrite=overwrite,
+                    collate=False,
+                )
+            else:
+                if part_manifest.is_file() and part_storage.exists() and not overwrite:
+                    try:
+                        verify_shard_ids(shard_path, [part_manifest])
+                        logging.info(
+                            "Verified completed shard; skipping: %s", part_manifest.name
+                        )
+                        output_parts.append(part_manifest)
+                        continue
+                    except RuntimeError:
+                        logging.warning(
+                            "Incomplete shard manifest detected; recomputing %s",
+                            part_manifest.name,
+                        )
+                        part_manifest.unlink(missing_ok=True)
+                        if part_storage.exists():
+                            shutil.rmtree(part_storage)
 
-        if not part_manifest.is_file():
-            raise RuntimeError(
-                f"Lhotse did not write the expected feature manifest: {part_manifest}"
-            )
-        output_parts.append(part_manifest)
-        logging.info("Saved feature-bearing cuts: %s", part_manifest)
+                cuts = CutSet.from_file(shard_path)
+                num_chunks = (
+                    min(len(cuts), num_workers * 4)
+                    if (executor is not None and len(cuts) > 1)
+                    else 1
+                )
+                cuts_with_feats = cuts.compute_and_store_features(
+                    extractor=extractor,
+                    storage_path=str(part_storage.resolve()),
+                    num_jobs=num_chunks,
+                    storage_type=LilcomChunkyWriter,
+                    executor=executor,
+                )
+                tmp_part = part_manifest.with_name(
+                    part_manifest.name.replace(".jsonl.gz", ".tmp.jsonl.gz")
+                )
+                tmp_part.unlink(missing_ok=True)
+                cuts_with_feats.to_file(tmp_part)
+                verify_shard_ids(shard_path, [tmp_part])
+                tmp_part.replace(part_manifest)
+
+            if not part_manifest.is_file():
+                raise RuntimeError(
+                    f"Lhotse did not write the expected feature manifest: {part_manifest}"
+                )
+            output_parts.append(part_manifest)
+            logging.info("Saved feature-bearing cuts: %s", part_manifest)
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
 
     if not output_parts:
         raise RuntimeError(f"No feature parts were produced for split={split}")
@@ -288,7 +316,7 @@ def compute_split(
             "Lhotse KaldifeatFbank" if active_backend == "kaldifeat" else "Lhotse Fbank"
         ),
         "storage_type": "LilcomChunkyWriter",
-        "device": str(device) if active_backend == "kaldifeat" else "cpu",
+        "device": active_device,
         "duration_mismatch_tolerance": duration_mismatch_tolerance,
     }
     config_path = output_manifest.with_suffix(".config.json")
@@ -318,14 +346,8 @@ def main() -> None:
         "--extractor",
         choices=("auto", "kaldifeat", "lhotse"),
         default="auto",
-        help="Feature extractor backend; 'auto' tries kaldifeat then falls back to Lhotse Fbank.",
     )
-    parser.add_argument(
-        "--duration-mismatch-tolerance",
-        type=float,
-        default=0.5,
-        help="Tolerance (seconds) for MP3 header vs decoded audio duration mismatch.",
-    )
+    parser.add_argument("--duration-mismatch-tolerance", type=float, default=0.5)
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
 
@@ -336,11 +358,6 @@ def main() -> None:
     if args.chunk_size < 1 or args.batch_duration <= 0 or args.num_workers < 0:
         raise ValueError(
             "chunk-size/batch-duration must be positive and num-workers non-negative"
-        )
-    if args.num_mel_bins != 80:
-        logging.warning(
-            "The current PersianConformerCTC default expects 80-bin Fbank; "
-            "ensure --feature-dim matches --num-mel-bins during training."
         )
 
     manifest_dir = args.manifest_dir.expanduser().resolve()
@@ -366,7 +383,7 @@ def main() -> None:
         batch_duration=args.batch_duration,
         num_workers=args.num_workers,
         num_mel_bins=args.num_mel_bins,
-        device=resolve_device(args.device),
+        device_name=args.device,
         extractor_backend=args.extractor,
         duration_mismatch_tolerance=args.duration_mismatch_tolerance,
         overwrite=args.overwrite,
