@@ -204,9 +204,15 @@ def main() -> None:
         default=20,
         help="Top-k non-blank tokens expanded per frame in beam search (0 disables pruning).",
     )
-    parser.add_argument("--max-duration", type=float, default=60.0)
+    parser.add_argument("--max-duration", type=float, default=120.0)
     parser.add_argument("--num-buckets", type=int, default=20)
     parser.add_argument("--num-workers", type=int, default=2)
+    parser.add_argument(
+        "--feature-mode",
+        choices=("precomputed", "on_the_fly"),
+        default="precomputed",
+        help="Use precomputed Fbank cuts or extract features on the fly.",
+    )
     parser.add_argument(
         "--sampling-rate",
         type=int,
@@ -248,7 +254,13 @@ def main() -> None:
         raise ValueError("sampling-rate must be positive")
 
     sp = spm.SentencePieceProcessor(model_file=str(args.lang_dir / "bpe.model"))
-    cuts_path = args.manifest_dir / f"cuts_{args.split}.jsonl.gz"
+    feature_suffix = "_fbank" if args.feature_mode == "precomputed" else ""
+    cuts_path = args.manifest_dir / f"cuts_{args.split}{feature_suffix}.jsonl.gz"
+    if not cuts_path.is_file():
+        raise FileNotFoundError(
+            f"Cut manifest not found: {cuts_path}. "
+            "For --feature-mode precomputed, run prepare_fbank.sh first."
+        )
     cuts = load_manifest_lazy(cuts_path)
     datamodule = CommonVoiceAsrDataModule(
         max_duration=args.max_duration,
@@ -257,6 +269,8 @@ def main() -> None:
         sampling_rate=sampling_rate,
         num_mel_bins=int(config.get("feature_dim", 80)),
         enable_spec_aug=False,
+        feature_mode=args.feature_mode,
+        persistent_workers=True,
     )
     loader = datamodule.test_dataloaders(cuts)
 

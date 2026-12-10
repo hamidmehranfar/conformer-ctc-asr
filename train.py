@@ -21,7 +21,7 @@ from torch.utils.tensorboard import SummaryWriter
 from lhotse import load_manifest_lazy
 from sentencepiece import SentencePieceProcessor
 from icefall.bpe_graph_compiler import BpeCtcTrainingGraphCompiler
-from icefall.utils import encode_supervisions
+from icefall.utils import create_grad_scaler, encode_supervisions, torch_autocast
 
 from asr_datamodule import CommonVoiceAsrDataModule
 from data_selection import select_sample_ids
@@ -57,9 +57,51 @@ def get_args() -> argparse.Namespace:
         default=60.0,
         help="Maximum total audio duration per Lhotse batch, in seconds.",
     )
-    parser.add_argument("--num-buckets", type=int, default=20)
-    parser.add_argument("--num-workers", type=int, default=2)
+    parser.add_argument("--num-buckets", type=int, default=30)
+    parser.add_argument("--num-workers", type=int, default=4)
+    parser.add_argument(
+        "--feature-mode",
+        choices=("precomputed", "on_the_fly"),
+        default="precomputed",
+        help="Use precomputed Fbank manifests (recommended) or extract Fbank on the fly.",
+    )
+    parser.add_argument(
+        "--reuse-static-dataloader",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Build the training DataLoader once and reuse it across epochs when "
+            "dynamic selection is disabled. Use --no-reuse-static-dataloader to opt out."
+        ),
+    )
+    parser.add_argument(
+        "--persistent-workers",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Keep DataLoader workers alive between epochs when num-workers > 0.",
+    )
     parser.add_argument("--enable-spec-aug", action="store_true")
+    parser.add_argument(
+        "--use-amp",
+        action="store_true",
+        help="Enable automatic mixed precision for the Conformer forward pass.",
+    )
+    parser.add_argument(
+        "--amp-dtype",
+        choices=("fp16", "bf16"),
+        default="fp16",
+        help="AMP dtype. fp16 is the recommended option for NVIDIA T4 GPUs.",
+    )
+    parser.add_argument(
+        "--finite-check-interval",
+        type=int,
+        default=200,
+        help=(
+            "Check model log-probs for NaN/Inf every N optimizer steps. "
+            "Per-utterance CTC losses are masked without CPU synchronization. "
+            "Set 0 to disable the periodic model-output check."
+        ),
+    )
 
     # Small Conformer settings; all values are explicit and saved in checkpoints.
     parser.add_argument("--encoder-dim", type=int, default=144)
@@ -234,19 +276,52 @@ def is_ctc_feasible(
     return approx_out_frames > 0 and approx_out_frames >= min_needed_frames
 
 
+def _autocast_context(device: torch.device, enabled: bool, amp_dtype: torch.dtype):
+    """Use icefall's version-compatible autocast context manager."""
+    return torch_autocast(
+        device_type=device.type,
+        dtype=amp_dtype,
+        enabled=enabled,
+    )
+
+
 def compute_ctc_loss(
     model: torch.nn.Module,
     batch: dict,
     graph_compiler: BpeCtcTrainingGraphCompiler,
     subsampling_factor: int,
     output_beam: float,
-) -> tuple[torch.Tensor, float, int, int]:
-    features = batch["inputs"].to(graph_compiler.device)
-    supervisions = batch["supervisions"]
-    nnet_output, _, _ = model(features, supervisions)
+    amp_enabled: bool = False,
+    amp_dtype: torch.dtype = torch.float16,
+    check_model_finite: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute CTC loss without per-batch CPU synchronization.
 
-    if not torch.isfinite(nnet_output).all():
-        raise FloatingPointError("Model produced non-finite log-probs (nnet_output)")
+    Important performance details:
+    - The Conformer forward pass can use autocast; k2 receives FP32 log-probs.
+    - Per-utterance non-finite CTC losses are masked with tensor operations.
+    - Loss sum, valid frame count and skipped count remain device tensors.
+      They are copied to CPU only at logging/epoch boundaries.
+    - The expensive Python-side finite check of the full model output is
+      performed periodically (controlled by --finite-check-interval).
+    """
+    device = graph_compiler.device
+    features = batch["inputs"].to(device, non_blocking=True)
+    supervisions = batch["supervisions"]
+
+    with _autocast_context(device, amp_enabled, amp_dtype):
+        nnet_output, _, _ = model(features, supervisions)
+
+    # k2 DenseFsaVec/CTC is deliberately kept in FP32 for numerical safety.
+    nnet_output = nnet_output.float()
+
+    if check_model_finite:
+        # One explicit synchronization at the configured interval, not every batch.
+        if not bool(torch.isfinite(nnet_output).all()):
+            raise FloatingPointError(
+                "Model produced non-finite log-probs (nnet_output). "
+                "The periodic finite check caught NaN/Inf."
+            )
 
     # Icefall sorts supervision segments by duration for k2's CTC intersection.
     supervision_segments, texts = encode_supervisions(
@@ -267,28 +342,26 @@ def compute_ctc_loss(
         use_double_scores=True,
     )
 
+    # Do not call .item(), bool(tensor), or .cpu() for ordinary batches.
+    # torch.where keeps all counters and reductions on the current GPU.
     finite_mask = torch.isfinite(utt_losses)
-    num_skipped = int((~finite_mask).sum().item())
-    if num_skipped > 0:
-        logging.warning(
-            "Skipping %d / %d utterance(s) with non-finite k2 CTC loss in batch",
-            num_skipped,
-            int(utt_losses.numel()),
-        )
-        if not finite_mask.any():
-            # Keep autograd graph intact for DDP synchronization without updating weights.
-            zero_loss = nnet_output.sum() * 0.0
-            return zero_loss, 0.0, 0, num_skipped
-        utt_losses = utt_losses[finite_mask]
-        valid_frames = int(supervision_segments[finite_mask.cpu(), 2].sum().item())
-    else:
-        valid_frames = int(supervision_segments[:, 2].sum().item())
+    safe_utt_losses = torch.where(finite_mask, utt_losses, torch.zeros_like(utt_losses))
+    loss_sum = safe_utt_losses.sum()
 
-    loss_sum = utt_losses.sum()
-    # Normalize loss by valid frames so gradient magnitude is stable across
-    # dynamic buckets and clip_grad_norm_ behaves predictably with AdamW.
-    loss = loss_sum / max(valid_frames, 1)
-    return loss, float(loss_sum.detach().item()), valid_frames, num_skipped
+    supervision_frame_counts = supervision_segments[:, 2].to(
+        device=utt_losses.device, dtype=torch.float32
+    )
+    valid_frames = torch.where(
+        finite_mask,
+        supervision_frame_counts,
+        torch.zeros_like(supervision_frame_counts),
+    ).sum()
+    num_skipped = (~finite_mask).sum()
+
+    # If all CTC losses in this batch are invalid, clamp_min gives a graph-safe
+    # zero loss. CTC feasibility filtering should make this an exceptional case.
+    loss = loss_sum / valid_frames.clamp_min(1.0)
+    return loss, loss_sum.detach(), valid_frames.detach(), num_skipped.detach()
 
 
 @torch.no_grad()
@@ -300,26 +373,41 @@ def evaluate(
     device: torch.device,
     rank: int,
     world_size: int,
+    amp_enabled: bool,
+    amp_dtype: torch.dtype,
 ) -> float:
-    # Unwrap DDP during eval so BatchNorm buffer broadcasts cannot deadlock
-    # when validation ranks receive unequal batch counts (drop_last=False).
+    # Unwrap DDP during eval so buffer broadcasts cannot deadlock when
+    # validation ranks receive unequal batch counts (drop_last=False).
     eval_model = model.module if isinstance(model, DDP) else model
     eval_model.eval()
     total_stats = torch.zeros(3, device=device, dtype=torch.float64)
-    for batch in loader:
-        loss, loss_sum, num_frames, num_skipped = compute_ctc_loss(
-            eval_model, batch, graph_compiler, args.subsampling_factor, args.output_beam
+
+    for batch_idx, batch in enumerate(loader):
+        should_check = (
+            args.finite_check_interval > 0
+            and batch_idx % args.finite_check_interval == 0
         )
-        del loss
-        total_stats[0] += loss_sum
-        total_stats[1] += num_frames
-        total_stats[2] += num_skipped
+        _, loss_sum, num_frames, num_skipped = compute_ctc_loss(
+            eval_model,
+            batch,
+            graph_compiler,
+            args.subsampling_factor,
+            args.output_beam,
+            amp_enabled=amp_enabled,
+            amp_dtype=amp_dtype,
+            check_model_finite=should_check,
+        )
+        total_stats[0] += loss_sum.to(torch.float64)
+        total_stats[1] += num_frames.to(torch.float64)
+        total_stats[2] += num_skipped.to(torch.float64)
+
     if world_size > 1:
         dist.all_reduce(total_stats, op=dist.ReduceOp.SUM)
+
     model.train()
     if is_main_process(rank) and total_stats[2].item() > 0:
         logging.warning(
-            "Validation skipped %d utterance(s) due to non-finite CTC loss",
+            "Validation skipped %d utterance(s) with non-finite CTC loss",
             int(total_stats[2].item()),
         )
     if total_stats[1].item() <= 0:
@@ -337,6 +425,7 @@ def save_checkpoint(
     best_valid_loss: float,
     args: argparse.Namespace,
     rank: int,
+    scaler,
 ) -> None:
     if rank != 0:
         return
@@ -346,6 +435,7 @@ def save_checkpoint(
         "model": unwrapped.state_dict(),
         "optimizer": optimizer.state_dict(),
         "scheduler": scheduler.state_dict(),
+        "scaler": scaler.state_dict(),
         "epoch": epoch,
         "global_step": global_step,
         "best_valid_loss": best_valid_loss,
@@ -377,6 +467,14 @@ def main() -> None:
         raise ValueError("train-split and valid-split must be non-empty")
     if args.num_epochs < 1 or args.start_epoch < 0:
         raise ValueError("num-epochs must be >= 1 and start-epoch must be >= 0")
+    if args.max_duration <= 0:
+        raise ValueError("max-duration must be positive")
+    if args.num_buckets < 1:
+        raise ValueError("num-buckets must be positive")
+    if args.num_workers < 0:
+        raise ValueError("num-workers cannot be negative")
+    if args.finite_check_interval < 0:
+        raise ValueError("finite-check-interval cannot be negative")
     if args.sampling_rate <= 0:
         raise ValueError("sampling-rate must be positive")
     if args.min_sample_duration < 0 or args.max_sample_duration < 0:
@@ -412,6 +510,22 @@ def main() -> None:
         raise ValueError("cnn-module-kernel must be a positive odd integer")
 
     rank, world_size, local_rank, device = setup_distributed()
+    amp_enabled = bool(args.use_amp)
+    if amp_enabled and device.type != "cuda":
+        raise RuntimeError("--use-amp requires CUDA")
+    if args.amp_dtype == "bf16" and amp_enabled:
+        if not torch.cuda.is_bf16_supported():
+            raise RuntimeError(
+                "This GPU does not support BF16 autocast. Use --amp-dtype fp16 "
+                "(recommended for NVIDIA T4)."
+            )
+        amp_dtype = torch.bfloat16
+    else:
+        amp_dtype = torch.float16
+    scaler_enabled = amp_enabled and amp_dtype == torch.float16
+    # Use icefall's helper to stay compatible with both older PyTorch versions
+    # and PyTorch >= 2.3, which changed the GradScaler constructor.
+    scaler = create_grad_scaler(device="cuda", enabled=scaler_enabled)
     fix_seed(args.seed + rank)
     args.exp_dir.mkdir(parents=True, exist_ok=True)
     if is_main_process(rank):
@@ -427,8 +541,13 @@ def main() -> None:
         logging.basicConfig(level=logging.WARNING)
 
     # Validate required Lhotse manifests and tokenizer artifacts.
-    train_cuts_path = args.manifest_dir / f"cuts_{args.train_split}.jsonl.gz"
-    valid_cuts_path = args.manifest_dir / f"cuts_{args.valid_split}.jsonl.gz"
+    feature_suffix = "_fbank" if args.feature_mode == "precomputed" else ""
+    train_cuts_path = (
+        args.manifest_dir / f"cuts_{args.train_split}{feature_suffix}.jsonl.gz"
+    )
+    valid_cuts_path = (
+        args.manifest_dir / f"cuts_{args.valid_split}{feature_suffix}.jsonl.gz"
+    )
     metadata_path = args.manifest_dir / f"metadata_{args.train_split}.tsv"
     for path in (
         train_cuts_path,
@@ -442,11 +561,12 @@ def main() -> None:
 
     if is_main_process(rank):
         logging.info(
-            "Using splits: train_split=%s (%s), valid_split=%s (%s)",
+            "Using splits: train_split=%s (%s), valid_split=%s (%s), feature_mode=%s",
             args.train_split,
             train_cuts_path,
             args.valid_split,
             valid_cuts_path,
+            args.feature_mode,
         )
 
     sp = SentencePieceProcessor(model_file=str(args.lang_dir / "bpe.model"))
@@ -539,6 +659,8 @@ def main() -> None:
         seed=args.seed,
         world_size=world_size,
         rank=rank,
+        feature_mode=args.feature_mode,
+        persistent_workers=args.persistent_workers,
     )
     valid_dl = data_module.valid_dataloaders(valid_cuts)
 
@@ -603,6 +725,8 @@ def main() -> None:
         optimizer.load_state_dict(state["optimizer"])
         if "scheduler" in state:
             scheduler.load_state_dict(state["scheduler"])
+        if "scaler" in state and scaler.is_enabled():
+            scaler.load_state_dict(state["scaler"])
         global_step = int(state.get("global_step", start_epoch * est_batches_per_epoch))
         best_valid_loss = float(state.get("best_valid_loss", best_valid_loss))
         if is_main_process(rank):
@@ -615,30 +739,73 @@ def main() -> None:
     )
     history_path = args.exp_dir / "history.jsonl"
 
-    for epoch in range(start_epoch, args.num_epochs):
+    # When selection is static, compute it once and (by default) build one
+    # training DataLoader that is reused for every epoch. Dynamic selection
+    # intentionally constructs a fresh CutSet/DataLoader for each epoch.
+    static_selected_ids: Optional[set[str]] = None
+    static_train_dl = None
+    if not args.dynamic_selection:
         if fixed_ids is not None:
-            selected_ids = fixed_ids
+            static_selected_ids = fixed_ids
         elif args.selection_strategy == "none":
-            selected_ids = available_cut_ids
+            static_selected_ids = available_cut_ids
         else:
+            static_selected_ids = set(
+                select_sample_ids(
+                    metadata,
+                    args.selection_strategy,
+                    args.selection_fraction,
+                    args.selection_seed,
+                    0,
+                    args.length_mode,
+                )
+            )
+        if not static_selected_ids:
+            raise RuntimeError("The static selected training subset is empty")
+        if args.reuse_static_dataloader:
+            static_cuts = train_cuts.filter(lambda cut: cut.id in static_selected_ids)
+            static_train_dl = data_module.train_dataloaders(static_cuts)
+            if world_size > 1 and hasattr(static_train_dl.sampler, "drop_last"):
+                static_train_dl.sampler.drop_last = True
+            if is_main_process(rank):
+                logging.info(
+                    "Created one reusable static training DataLoader (%d/%d cuts)",
+                    len(static_selected_ids),
+                    len(available_cut_ids),
+                )
+
+    for epoch in range(start_epoch, args.num_epochs):
+        if args.dynamic_selection:
             selected_ids = set(
                 select_sample_ids(
                     metadata,
                     args.selection_strategy,
                     args.selection_fraction,
                     args.selection_seed,
-                    epoch if args.dynamic_selection else 0,
+                    epoch,
                     args.length_mode,
                 )
             )
+            if not selected_ids:
+                raise RuntimeError("The selected training subset is empty")
+            epoch_cuts = train_cuts.filter(lambda cut: cut.id in selected_ids)
+            train_dl = data_module.train_dataloaders(epoch_cuts)
+            if world_size > 1 and hasattr(train_dl.sampler, "drop_last"):
+                train_dl.sampler.drop_last = True
+        else:
+            assert static_selected_ids is not None
+            selected_ids = static_selected_ids
+            if args.reuse_static_dataloader:
+                assert static_train_dl is not None
+                train_dl = static_train_dl
+            else:
+                epoch_cuts = train_cuts.filter(lambda cut: cut.id in selected_ids)
+                train_dl = data_module.train_dataloaders(epoch_cuts)
+                if world_size > 1 and hasattr(train_dl.sampler, "drop_last"):
+                    train_dl.sampler.drop_last = True
 
-        if not selected_ids:
-            raise RuntimeError("The selected training subset is empty")
-        epoch_cuts = train_cuts.filter(lambda cut: cut.id in selected_ids)
-        train_dl = data_module.train_dataloaders(epoch_cuts)
-        # Ensure identical batch counts across DDP ranks to avoid NCCL deadlock.
-        if world_size > 1 and hasattr(train_dl.sampler, "drop_last"):
-            train_dl.sampler.drop_last = True
+        # set_epoch changes the sampler's deterministic shuffle while reusing
+        # the same DataLoader (and persistent workers) for static selections.
         train_dl.sampler.set_epoch(epoch)
 
         if is_main_process(rank):
@@ -647,35 +814,52 @@ def main() -> None:
                 "\n".join(sorted(selected_ids)) + "\n", encoding="utf-8"
             )
             logging.info(
-                "Epoch %d (%s): selected %d / %d training samples",
+                "Epoch %d (%s): selected %d / %d training samples; dynamic_selection=%s; reuse_static_dataloader=%s",
                 epoch,
                 args.train_split,
                 len(selected_ids),
                 len(metadata),
+                args.dynamic_selection,
+                args.reuse_static_dataloader and not args.dynamic_selection,
             )
 
         model.train()
-        epoch_loss_sum = 0.0
-        epoch_frames = 0
-        epoch_skipped = 0
+        epoch_stats = torch.zeros(3, device=device, dtype=torch.float64)
         for batch_idx, batch in enumerate(train_dl):
             optimizer.zero_grad(set_to_none=True)
-            loss, loss_sum, num_frames, num_skipped = compute_ctc_loss(
-                model, batch, graph_compiler, args.subsampling_factor, args.output_beam
+            check_finite = (
+                args.finite_check_interval > 0
+                and batch_idx % args.finite_check_interval == 0
             )
-            if not torch.isfinite(loss):
-                raise FloatingPointError(
-                    f"Non-finite CTC loss at epoch={epoch}, batch={batch_idx}"
-                )
-            loss.backward()
-            clip_grad_norm_(model.parameters(), args.grad_clip)
-            optimizer.step()
-            scheduler.step()
-            global_step += 1
+            loss, loss_sum, num_frames, num_skipped = compute_ctc_loss(
+                model,
+                batch,
+                graph_compiler,
+                args.subsampling_factor,
+                args.output_beam,
+                amp_enabled=amp_enabled,
+                amp_dtype=amp_dtype,
+                check_model_finite=check_finite,
+            )
 
-            epoch_loss_sum += loss_sum
-            epoch_frames += num_frames
-            epoch_skipped += num_skipped
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            clip_grad_norm_(model.parameters(), args.grad_clip)
+
+            old_scale = scaler.get_scale()
+            scaler.step(optimizer)
+            scaler.update()
+            # GradScaler skips optimizer.step() when it detects inf/nan grads.
+            optimizer_step_applied = (
+                not scaler.is_enabled() or scaler.get_scale() >= old_scale
+            )
+            if optimizer_step_applied:
+                scheduler.step()
+                global_step += 1
+
+            epoch_stats[0] += loss_sum.to(torch.float64)
+            epoch_stats[1] += num_frames.to(torch.float64)
+            epoch_stats[2] += num_skipped.to(torch.float64)
 
             if (
                 is_main_process(rank)
@@ -683,34 +867,53 @@ def main() -> None:
                 and batch_idx % args.log_interval == 0
             ):
                 current_lr = optimizer.param_groups[0]["lr"]
+                # One device-to-host synchronization for all log scalars.
+                log_values = (
+                    torch.stack(
+                        (
+                            loss.detach().float(),
+                            num_frames.detach().float(),
+                            num_skipped.detach().float(),
+                        )
+                    )
+                    .cpu()
+                    .tolist()
+                )
+                batch_loss = float(log_values[0])
+                batch_frames = int(log_values[1])
+                batch_skipped = int(log_values[2])
                 logging.info(
-                    "epoch=%d batch=%d step=%d lr=%.6g ctc_loss_per_frame=%.5f frames=%d",
+                    "epoch=%d batch=%d step=%d lr=%.6g ctc_loss_per_frame=%.5f frames=%d skipped=%d amp=%s",
                     epoch,
                     batch_idx,
                     global_step,
                     current_lr,
-                    float(loss.detach().item()),
-                    num_frames,
+                    batch_loss,
+                    batch_frames,
+                    batch_skipped,
+                    amp_enabled,
                 )
                 if writer is not None:
-                    writer.add_scalar(
-                        "train/loss_per_frame", float(loss.detach().item()), global_step
-                    )
+                    writer.add_scalar("train/loss_per_frame", batch_loss, global_step)
                     writer.add_scalar("train/lr", current_lr, global_step)
 
-        train_stats = torch.tensor(
-            [epoch_loss_sum, epoch_frames, epoch_skipped],
-            device=device,
-            dtype=torch.float64,
-        )
         if world_size > 1:
-            dist.all_reduce(train_stats, op=dist.ReduceOp.SUM)
+            dist.all_reduce(epoch_stats, op=dist.ReduceOp.SUM)
         train_loss_per_frame = float(
-            (train_stats[0] / train_stats[1].clamp_min(1)).item()
+            (epoch_stats[0] / epoch_stats[1].clamp_min(1)).item()
         )
-
+        epoch_skipped = int(epoch_stats[2].item())
+        epoch_frames = int(epoch_stats[1].item())
         valid_loss = evaluate(
-            model, valid_dl, graph_compiler, args, device, rank, world_size
+            model,
+            valid_dl,
+            graph_compiler,
+            args,
+            device,
+            rank,
+            world_size,
+            amp_enabled=amp_enabled,
+            amp_dtype=amp_dtype,
         )
         record = {
             "epoch": epoch,
@@ -719,7 +922,14 @@ def main() -> None:
             "valid_split": args.valid_split,
             "train_loss_per_frame": train_loss_per_frame,
             "valid_loss_per_frame": valid_loss,
-            "skipped_train_utterances": int(train_stats[2].item()),
+            "skipped_train_utterances": epoch_skipped,
+            "train_frames": epoch_frames,
+            "amp_enabled": amp_enabled,
+            "amp_dtype": args.amp_dtype if amp_enabled else "off",
+            "feature_mode": args.feature_mode,
+            "reuse_static_dataloader": bool(
+                args.reuse_static_dataloader and not args.dynamic_selection
+            ),
             "selected_samples": len(selected_ids),
             "selection_strategy": args.selection_strategy,
             "selection_fraction": args.selection_fraction,
@@ -751,6 +961,7 @@ def main() -> None:
                 best_valid_loss,
                 args,
                 rank,
+                scaler,
             )
         save_checkpoint(
             args.exp_dir / f"epoch-{epoch}.pt",
@@ -762,6 +973,7 @@ def main() -> None:
             best_valid_loss,
             args,
             rank,
+            scaler,
         )
         if world_size > 1:
             dist.barrier()
