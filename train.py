@@ -24,6 +24,7 @@ from icefall.bpe_graph_compiler import BpeCtcTrainingGraphCompiler
 from icefall.utils import create_grad_scaler, encode_supervisions, torch_autocast
 
 from asr_datamodule import CommonVoiceAsrDataModule
+from audio_level_metrics import evaluate_audio_level
 from data_selection import select_sample_ids
 from model import PersianConformerCTC
 
@@ -101,6 +102,59 @@ def get_args() -> argparse.Namespace:
             "Per-utterance CTC losses are masked without CPU synchronization. "
             "Set 0 to disable the periodic model-output check."
         ),
+    )
+
+    # Optional audio-level diagnostics. These are separate from the training
+    # objective/validation loss, which remains normalized by encoder frames.
+    parser.add_argument(
+        "--audio-metrics-before-training",
+        action="store_true",
+        help="Evaluate requested audio-level metrics once before the first optimizer update.",
+    )
+    parser.add_argument(
+        "--audio-metrics-every-epochs",
+        type=int,
+        default=0,
+        help="Evaluate requested audio-level metrics every N completed epochs; 0 disables periodic evaluation.",
+    )
+    parser.add_argument(
+        "--audio-metrics-splits",
+        type=str,
+        default="train",
+        help="Comma-separated split names: train, valid/dev, test, or another cuts_<split> manifest.",
+    )
+    parser.add_argument(
+        "--audio-metric-probability",
+        action="store_true",
+        help="Measure per-audio output posterior distribution (entropy, confidence, blank posterior, class distribution).",
+    )
+    parser.add_argument(
+        "--audio-metric-ctc-loss",
+        action="store_true",
+        help="Compute k2 CTC negative log-likelihood per audio (also normalized per target token).",
+    )
+    parser.add_argument(
+        "--audio-metric-wer",
+        action="store_true",
+        help="Greedy-decode each audio and compute per-utterance and corpus WER.",
+    )
+    parser.add_argument(
+        "--audio-metrics-save-per-utterance",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Save one TSV row per audio file and rank (use --no-audio-metrics-save-per-utterance to disable).",
+    )
+    parser.add_argument(
+        "--audio-metrics-max-samples",
+        type=int,
+        default=0,
+        help="Optional deterministic cap per split for diagnostics; 0 evaluates the full split.",
+    )
+    parser.add_argument(
+        "--audio-probability-top-k",
+        type=int,
+        default=5,
+        help="Number of highest mean posterior token probabilities saved per audio.",
     )
 
     # Small Conformer settings; all values are explicit and saved in checkpoints.
@@ -461,6 +515,116 @@ def read_selected_ids(path: Path) -> set[str]:
     return values
 
 
+def parse_audio_metric_splits(value: str) -> list[str]:
+    """Parse a comma-separated list while preserving the user's split labels."""
+    splits = [part.strip() for part in value.split(",") if part.strip()]
+    if not splits:
+        raise ValueError("--audio-metrics-splits must contain at least one split name")
+    # Remove duplicates without changing the order.
+    return list(dict.fromkeys(splits))
+
+
+def first_n_cuts(cuts, max_samples: int):
+    """Return a deterministic manifest-order prefix without materializing all Cuts."""
+    if max_samples <= 0:
+        return cuts
+    selected_ids: set[str] = set()
+    for index, cut in enumerate(cuts):
+        if index >= max_samples:
+            break
+        selected_ids.add(str(cut.id))
+    if not selected_ids:
+        raise RuntimeError("The requested audio-metrics subset is empty")
+    return cuts.filter(lambda cut: str(cut.id) in selected_ids)
+
+
+def build_audio_metric_loaders(
+    split_names: list[str],
+    *,
+    train_cuts,
+    valid_cuts,
+    manifest_dir: Path,
+    feature_suffix: str,
+    data_module: CommonVoiceAsrDataModule,
+    train_split_name: str,
+    valid_split_name: str,
+    max_samples: int,
+) -> dict[str, object]:
+    """Create deterministic, non-augmented evaluation loaders for requested splits.
+
+    The `train` loader covers all eligible training Cuts after the normal duration
+    and CTC-feasibility filters. It is intentionally not restricted to the
+    currently selected subset, so its score remains comparable across epochs of
+    dynamic data selection.
+    """
+    loaders: dict[str, object] = {}
+    for requested_name in split_names:
+        if requested_name == "train" or requested_name == train_split_name:
+            cuts = train_cuts
+            output_name = requested_name
+        elif requested_name in {"valid", "validation", valid_split_name}:
+            cuts = valid_cuts
+            output_name = requested_name
+        else:
+            cuts_path = manifest_dir / f"cuts_{requested_name}{feature_suffix}.jsonl.gz"
+            if not cuts_path.is_file():
+                raise FileNotFoundError(
+                    f"Audio-metric split '{requested_name}' was requested, but its Cut manifest does not exist: {cuts_path}"
+                )
+            cuts = load_manifest_lazy(cuts_path)
+            output_name = requested_name
+
+        cuts = first_n_cuts(cuts, max_samples)
+        loader = data_module.valid_dataloaders(cuts)
+        if hasattr(loader.sampler, "set_epoch"):
+            loader.sampler.set_epoch(0)
+        loaders[output_name] = loader
+    return loaders
+
+
+def run_requested_audio_metrics(
+    *,
+    phase: str,
+    loaders: dict[str, object],
+    model: torch.nn.Module,
+    graph_compiler: BpeCtcTrainingGraphCompiler,
+    sp: SentencePieceProcessor,
+    args: argparse.Namespace,
+    device: torch.device,
+    rank: int,
+    world_size: int,
+    amp_enabled: bool,
+    amp_dtype: torch.dtype,
+    writer: Optional[SummaryWriter],
+    tensorboard_step: int,
+) -> None:
+    """Run each requested audio-level diagnostic split on all DDP ranks."""
+    for split_name, loader in loaders.items():
+        evaluate_audio_level(
+            model=model,
+            loader=loader,
+            graph_compiler=graph_compiler,
+            sp=sp,
+            device=device,
+            split_name=split_name,
+            phase=phase,
+            output_dir=args.exp_dir / "audio_metrics",
+            rank=rank,
+            world_size=world_size,
+            subsampling_factor=args.subsampling_factor,
+            output_beam=args.output_beam,
+            amp_enabled=amp_enabled,
+            amp_dtype=amp_dtype,
+            compute_probability=args.audio_metric_probability,
+            compute_ctc_loss=args.audio_metric_ctc_loss,
+            compute_wer=args.audio_metric_wer,
+            probability_top_k=args.audio_probability_top_k,
+            save_per_utterance=args.audio_metrics_save_per_utterance,
+            tensorboard_writer=writer,
+            tensorboard_step=tensorboard_step,
+        )
+
+
 def main() -> None:
     args = get_args()
     if not args.train_split.strip() or not args.valid_split.strip():
@@ -475,6 +639,37 @@ def main() -> None:
         raise ValueError("num-workers cannot be negative")
     if args.finite_check_interval < 0:
         raise ValueError("finite-check-interval cannot be negative")
+    if args.audio_metrics_every_epochs < 0:
+        raise ValueError("audio-metrics-every-epochs cannot be negative")
+    if args.audio_metrics_max_samples < 0:
+        raise ValueError("audio-metrics-max-samples cannot be negative")
+    if args.audio_probability_top_k < 1:
+        raise ValueError("audio-probability-top-k must be >= 1")
+    audio_metric_types_enabled = any(
+        (
+            args.audio_metric_probability,
+            args.audio_metric_ctc_loss,
+            args.audio_metric_wer,
+        )
+    )
+    audio_metrics_scheduled = (
+        args.audio_metrics_before_training or args.audio_metrics_every_epochs > 0
+    )
+    if audio_metrics_scheduled and not audio_metric_types_enabled:
+        raise ValueError(
+            "Enable at least one metric: --audio-metric-probability, "
+            "--audio-metric-ctc-loss, or --audio-metric-wer."
+        )
+    if audio_metric_types_enabled and not audio_metrics_scheduled:
+        raise ValueError(
+            "You enabled an audio metric but did not schedule it. Add "
+            "--audio-metrics-before-training and/or --audio-metrics-every-epochs N."
+        )
+    audio_metric_split_names = (
+        parse_audio_metric_splits(args.audio_metrics_splits)
+        if audio_metrics_scheduled
+        else []
+    )
     if args.sampling_rate <= 0:
         raise ValueError("sampling-rate must be positive")
     if args.min_sample_duration < 0 or args.max_sample_duration < 0:
@@ -663,6 +858,29 @@ def main() -> None:
         persistent_workers=args.persistent_workers,
     )
     valid_dl = data_module.valid_dataloaders(valid_cuts)
+    audio_metric_loaders = (
+        build_audio_metric_loaders(
+            audio_metric_split_names,
+            train_cuts=train_cuts,
+            valid_cuts=valid_cuts,
+            manifest_dir=args.manifest_dir,
+            feature_suffix=feature_suffix,
+            data_module=data_module,
+            train_split_name=args.train_split,
+            valid_split_name=args.valid_split,
+            max_samples=args.audio_metrics_max_samples,
+        )
+        if audio_metrics_scheduled
+        else {}
+    )
+    if (
+        args.audio_metrics_every_epochs > 0
+        and any(name == "test" for name in audio_metric_loaders)
+        and is_main_process(rank)
+    ):
+        logging.warning(
+            "Test-set audio metrics are enabled during training. Do not use test WER/loss to tune hyperparameters or select checkpoints."
+        )
 
     graph_compiler = BpeCtcTrainingGraphCompiler(
         args.lang_dir,
@@ -773,6 +991,28 @@ def main() -> None:
                     len(static_selected_ids),
                     len(available_cut_ids),
                 )
+
+    if args.audio_metrics_before_training:
+        if is_main_process(rank):
+            logging.info(
+                "Running audio-level diagnostics before the first optimizer update; splits=%s",
+                list(audio_metric_loaders),
+            )
+        run_requested_audio_metrics(
+            phase="before_training",
+            loaders=audio_metric_loaders,
+            model=model,
+            graph_compiler=graph_compiler,
+            sp=sp,
+            args=args,
+            device=device,
+            rank=rank,
+            world_size=world_size,
+            amp_enabled=amp_enabled,
+            amp_dtype=amp_dtype,
+            writer=writer,
+            tensorboard_step=global_step,
+        )
 
     for epoch in range(start_epoch, args.num_epochs):
         if args.dynamic_selection:
@@ -915,6 +1155,25 @@ def main() -> None:
             amp_enabled=amp_enabled,
             amp_dtype=amp_dtype,
         )
+        if (
+            args.audio_metrics_every_epochs > 0
+            and (epoch + 1) % args.audio_metrics_every_epochs == 0
+        ):
+            run_requested_audio_metrics(
+                phase=f"epoch-{epoch + 1:04d}",
+                loaders=audio_metric_loaders,
+                model=model,
+                graph_compiler=graph_compiler,
+                sp=sp,
+                args=args,
+                device=device,
+                rank=rank,
+                world_size=world_size,
+                amp_enabled=amp_enabled,
+                amp_dtype=amp_dtype,
+                writer=writer,
+                tensorboard_step=global_step,
+            )
         record = {
             "epoch": epoch,
             "global_step": global_step,
@@ -941,6 +1200,11 @@ def main() -> None:
             "max_sample_duration": args.max_sample_duration,
             "sampling_rate": args.sampling_rate,
             "learning_rate": optimizer.param_groups[0]["lr"],
+            "audio_metrics_every_epochs": args.audio_metrics_every_epochs,
+            "audio_metrics_splits": audio_metric_split_names,
+            "audio_metric_probability": args.audio_metric_probability,
+            "audio_metric_ctc_loss": args.audio_metric_ctc_loss,
+            "audio_metric_wer": args.audio_metric_wer,
         }
         if is_main_process(rank):
             with open(history_path, "a", encoding="utf-8") as f:
