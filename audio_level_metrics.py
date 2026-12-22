@@ -177,6 +177,7 @@ def evaluate_audio_level(
     probability_top_k: int = 5,
     save_per_utterance: bool = True,
     remove_rank_shards: bool = True,
+    normalize_metric_text: bool = True,
     tensorboard_writer=None,
     tensorboard_step: int = 0,
 ) -> dict[str, Any]:
@@ -525,8 +526,12 @@ def evaluate_audio_level(
                         )
                         predicted_ids = _greedy_decode_ids(frame_ids, blank_id)
                         prediction = sp.decode(predicted_ids).strip()
-                        reference_norm = normalize_persian_for_metric(reference)
-                        prediction_norm = normalize_persian_for_metric(prediction)
+                        if normalize_metric_text:
+                            reference_norm = normalize_persian_for_metric(reference)
+                            prediction_norm = normalize_persian_for_metric(prediction)
+                        else:
+                            reference_norm = " ".join(str(reference).split())
+                            prediction_norm = " ".join(str(prediction).split())
                         if reference_norm.strip():
                             word_result = process_words(reference_norm, prediction_norm)
                             substitutions = int(word_result.substitutions)
@@ -679,6 +684,7 @@ def evaluate_audio_level(
             "reference_words": int(reduced["wer_ref_words"]),
             "audio_with_reference_words": int(reduced["wer_count"]),
             "definition": "Corpus WER = (S + D + I) / reference words. Mean utterance WER is reported separately.",
+            "metric_text_normalized": bool(normalize_metric_text),
         }
 
     if is_rank_zero(rank):

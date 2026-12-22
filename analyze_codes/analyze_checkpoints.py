@@ -27,14 +27,32 @@ def extract_state_dict(ckpt: dict) -> dict[str, torch.Tensor]:
     )
 
 
-def parameter_group(name: str) -> str:
+def detect_num_encoder_layers(ckpt: dict, sd: dict[str, torch.Tensor]) -> int:
+    """Auto-detect total Conformer encoder layers directly from checkpoint weights."""
+    indices = [
+        int(m.group(1))
+        for k in sd
+        if (m := re.search(r"encoder\.layers\.(\d+)\.", k)) is not None
+    ]
+    if indices:
+        return max(indices) + 1
+    for cfg_key in ("model_config", "args"):
+        cfg = ckpt.get(cfg_key)
+        if isinstance(cfg, dict) and cfg.get("num_encoder_layers"):
+            return int(cfg["num_encoder_layers"])
+    return 8
+
+
+def parameter_group(name: str, num_layers: int, split_idx: int) -> str:
     """Group PersianConformerCTC parameters into interpretable acoustic/linguistic layers."""
     if "encoder_embed" in name or "subsampling" in name:
         return "1_conv_subsampling"
     m = re.search(r"encoder\.layers\.(\d+)\.", name)
     if m:
         idx = int(m.group(1))
-        return "2_conformer_lower_0_3" if idx <= 3 else "3_conformer_upper_4_7"
+        if idx < split_idx:
+            return f"2_conformer_lower_0_{split_idx - 1}"
+        return f"3_conformer_upper_{split_idx}_{num_layers - 1}"
     if "ctc_output" in name or "output_layer" in name:
         return "4_ctc_head"
     return "5_other"
@@ -53,7 +71,10 @@ def load_metrics_jsonl(path: Path) -> pd.DataFrame:
 
 
 def compute_layer_drift(
-    exp_dir: Path, output_dir: Path, metrics_df: pd.DataFrame
+    exp_dir: Path,
+    output_dir: Path,
+    metrics_df: pd.DataFrame,
+    lower_layer_split: int | None = None,
 ) -> None:
     ckpt_files = []
     for p in exp_dir.glob("epoch-*.pt"):
@@ -68,6 +89,8 @@ def compute_layer_drift(
     print(f"Computing layer-wise weight drift across {len(ckpt_files)} checkpoints...")
     prev_sd = None
     init_sd = None
+    num_layers = 8
+    split_idx = 4
     drift_rows = []
 
     for ep, path in ckpt_files:
@@ -79,6 +102,20 @@ def compute_layer_drift(
         }
 
         if init_sd is None:
+            num_layers = detect_num_encoder_layers(ckpt, sd)
+            split_idx = (
+                lower_layer_split
+                if lower_layer_split is not None
+                else max(1, num_layers // 2)
+            )
+            if not (1 <= split_idx < num_layers):
+                raise ValueError(
+                    f"--lower-layer-split ({split_idx}) must be between 1 and {num_layers - 1}"
+                )
+            print(
+                f"Detected num_encoder_layers={num_layers} -> "
+                f"lower=[0..{split_idx - 1}], upper=[{split_idx}..{num_layers - 1}]"
+            )
             init_sd = sd
             prev_sd = sd
             continue
@@ -89,7 +126,7 @@ def compute_layer_drift(
         group_init_norm: dict[str, float] = {}
 
         for k, tensor in sd.items():
-            grp = parameter_group(k)
+            grp = parameter_group(k, num_layers=num_layers, split_idx=split_idx)
             diff_sq = float((tensor - prev_sd[k]).pow(2).sum().item())
             prev_sq = float(prev_sd[k].pow(2).sum().item())
             cum_sq = float((tensor - init_sd[k]).pow(2).sum().item())
@@ -334,9 +371,10 @@ def average_top_k_checkpoints(
 
     out_ckpt = {
         "model": avg_sd,
+        "model_config": template_ckpt.get("model_config", {}),
+        "training_config": template_ckpt.get("training_config", {}),
         "averaged_epochs": [ep for ep, _, _ in candidates],
         "averaged_valid_losses": [vl for _, vl, _ in candidates],
-        "args": template_ckpt.get("args", {}),
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(out_ckpt, out_path)
@@ -356,12 +394,28 @@ def main() -> None:
         default=5,
         help="Average top-K lowest valid_loss checkpoints (0 to skip)",
     )
+    parser.add_argument(
+        "--lower-layer-split",
+        type=int,
+        default=None,
+        help="Optional boundary index between lower and upper encoder layers (default: auto num_encoder_layers // 2).",
+    )
     args = parser.parse_args()
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    metrics_df = load_metrics_jsonl(args.exp_dir / "metrics.jsonl")
 
-    compute_layer_drift(args.exp_dir, args.output_dir, metrics_df)
+    hist_path = args.exp_dir / "history.jsonl"
+    if not hist_path.is_file():
+        hist_path = args.exp_dir / "metrics.jsonl"
+    metrics_df = load_metrics_jsonl(hist_path)
+
+    compute_layer_drift(
+        args.exp_dir,
+        args.output_dir,
+        metrics_df,
+        lower_layer_split=args.lower_layer_split,
+    )
+
     compute_early_proxy_correlation(
         args.exp_dir / "audio_metrics", args.split, args.output_dir
     )

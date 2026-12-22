@@ -51,6 +51,18 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--exp-dir", type=Path, default=Path("conformer_ctc/exp"))
     parser.add_argument("--num-epochs", type=int, default=20)
     parser.add_argument("--start-epoch", type=int, default=0)
+    parser.add_argument(
+        "--save-checkpoint-every-epochs",
+        type=int,
+        default=1,
+        help="Save numbered epoch-{epoch}.pt every N completed epochs; 0 disables it (does not affect best-valid-loss.pt).",
+    )
+    parser.add_argument(
+        "--save-last-checkpoint",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Save/overwrite last.pt after each completed epoch (use --no-save-last-checkpoint to disable).",
+    )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--max-duration",
@@ -155,6 +167,13 @@ def get_args() -> argparse.Namespace:
         type=int,
         default=5,
         help="Number of highest mean posterior token probabilities saved per audio.",
+    )
+
+    parser.add_argument(
+        "--normalize-metric-text",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Apply normalize_persian_for_metric before computing audio-level WER (use --no-normalize-metric-text for pre-cleaned labels).",
     )
 
     # Small Conformer settings; all values are explicit and saved in checkpoints.
@@ -620,6 +639,7 @@ def run_requested_audio_metrics(
             compute_wer=args.audio_metric_wer,
             probability_top_k=args.audio_probability_top_k,
             save_per_utterance=args.audio_metrics_save_per_utterance,
+            normalize_metric_text=args.normalize_metric_text,
             tensorboard_writer=writer,
             tensorboard_step=tensorboard_step,
         )
@@ -631,6 +651,8 @@ def main() -> None:
         raise ValueError("train-split and valid-split must be non-empty")
     if args.num_epochs < 1 or args.start_epoch < 0:
         raise ValueError("num-epochs must be >= 1 and start-epoch must be >= 0")
+    if args.save_checkpoint_every_epochs < 0:
+        raise ValueError("save-checkpoint-every-epochs cannot be negative")
     if args.max_duration <= 0:
         raise ValueError("max-duration must be positive")
     if args.num_buckets < 1:
@@ -936,8 +958,21 @@ def main() -> None:
     if start_epoch > 0:
         resume_path = args.exp_dir / f"epoch-{start_epoch - 1}.pt"
         if not resume_path.is_file():
-            raise FileNotFoundError(f"Cannot resume: {resume_path} does not exist")
+            last_path = args.exp_dir / "last.pt"
+            if last_path.is_file():
+                resume_path = last_path
+            else:
+                raise FileNotFoundError(
+                    f"Cannot resume: neither {resume_path} nor {last_path} exists"
+                )
         state = torch.load(resume_path, map_location=device, weights_only=False)
+        if (
+            resume_path.name == "last.pt"
+            and int(state.get("epoch", -1)) != start_epoch - 1
+        ):
+            raise ValueError(
+                f"last.pt is from epoch {state.get('epoch')}, cannot resume at --start-epoch {start_epoch}"
+            )
         unwrapped = model.module if isinstance(model, DDP) else model
         unwrapped.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
@@ -992,7 +1027,7 @@ def main() -> None:
                     len(available_cut_ids),
                 )
 
-    if args.audio_metrics_before_training:
+    if args.audio_metrics_before_training and start_epoch == 0:
         if is_main_process(rank):
             logging.info(
                 "Running audio-level diagnostics before the first optimizer update; splits=%s",
@@ -1012,6 +1047,13 @@ def main() -> None:
             amp_dtype=amp_dtype,
             writer=writer,
             tensorboard_step=global_step,
+        )
+    elif (
+        args.audio_metrics_before_training and start_epoch > 0 and is_main_process(rank)
+    ):
+        logging.info(
+            "Skipping --audio-metrics-before-training because training resumed at start_epoch=%d",
+            start_epoch,
         )
 
     for epoch in range(start_epoch, args.num_epochs):
@@ -1227,18 +1269,35 @@ def main() -> None:
                 rank,
                 scaler,
             )
-        save_checkpoint(
-            args.exp_dir / f"epoch-{epoch}.pt",
-            model,
-            optimizer,
-            scheduler,
-            epoch,
-            global_step,
-            best_valid_loss,
-            args,
-            rank,
-            scaler,
-        )
+        if (
+            args.save_checkpoint_every_epochs > 0
+            and (epoch + 1) % args.save_checkpoint_every_epochs == 0
+        ):
+            save_checkpoint(
+                args.exp_dir / f"epoch-{epoch}.pt",
+                model,
+                optimizer,
+                scheduler,
+                epoch,
+                global_step,
+                best_valid_loss,
+                args,
+                rank,
+                scaler,
+            )
+        if args.save_last_checkpoint:
+            save_checkpoint(
+                args.exp_dir / "last.pt",
+                model,
+                optimizer,
+                scheduler,
+                epoch,
+                global_step,
+                best_valid_loss,
+                args,
+                rank,
+                scaler,
+            )
         if world_size > 1:
             dist.barrier()
 

@@ -35,7 +35,7 @@ HOMOPHONE_MAP = str.maketrans(
 
 
 def strip_spaces(text: str) -> str:
-    return "".join(str(text).split())
+    return "".join(str(text).replace("\u200c", " ").split())
 
 
 def homophone_skeleton(text: str) -> str:

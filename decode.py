@@ -187,6 +187,12 @@ def main() -> None:
     )
     parser.add_argument("--split", choices=("dev", "test"), default="test")
     parser.add_argument(
+        "--normalize-metric-text",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Apply normalize_persian_for_metric before scoring WER/CER (use --no-normalize-metric-text for pre-cleaned labels).",
+    )
+    parser.add_argument(
         "--decode-method",
         choices=("greedy", "beam_search"),
         default="greedy",
@@ -307,13 +313,20 @@ def main() -> None:
                         output[i], utt_len, sp, blank_id=blank_id
                     )
 
+                if args.normalize_metric_text:
+                    ref_scored = normalize_persian_for_metric(reference)
+                    pred_scored = normalize_persian_for_metric(prediction)
+                else:
+                    ref_scored = " ".join(str(reference).split())
+                    pred_scored = " ".join(str(prediction).split())
+
                 rows.append(
                     {
                         "sample_id": cut_ids[i] if i < len(cut_ids) else "",
                         "reference": reference,
                         "prediction": prediction,
-                        "reference_norm": normalize_persian_for_metric(reference),
-                        "prediction_norm": normalize_persian_for_metric(prediction),
+                        "reference_norm": ref_scored,
+                        "prediction_norm": pred_scored,
                     }
                 )
 
@@ -332,6 +345,7 @@ def main() -> None:
         "decode": (
             "beam_search_ctc" if args.decode_method == "beam_search" else "greedy_ctc"
         ),
+        "metric_text_normalized": bool(args.normalize_metric_text),
     }
     if args.decode_method == "beam_search":
         metrics["beam_size"] = args.beam_size
