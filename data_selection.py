@@ -184,3 +184,148 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+def select_ddp_sample_ids(
+    df: pd.DataFrame,
+    method: str,
+    keep_ratio: float,
+    seed: int,
+    epoch: int,
+    num_epochs: int,
+    loss_scores: dict[str, float] | None = None,
+    easy2hard_final_random_fraction: float = 1.0 / 3.0,
+    schedule_start_epoch: int = 0,
+) -> tuple[list[str], dict]:
+    """Select sample IDs using the instance-wise strategies in DDP-ASR.
+
+    Methods:
+      - none: retain the complete training set;
+      - static: one deterministic random coreset (same IDs every epoch);
+      - random: a new random coreset each epoch;
+      - easy: retain the lowest per-utterance CTC-loss scores;
+      - hard: retain the highest per-utterance CTC-loss scores;
+      - easy2hard: progressively replace random samples with high-loss samples.
+
+    For score-based methods, samples without a score (e.g. rare non-finite CTC
+    cases or a distributed sampler's dropped tail) are used as random fallbacks
+    until enough scores are available. The recipe's default one-epoch full-data
+    warm-up is intended to provide a score for every training utterance.
+    """
+    valid_methods = {"none", "static", "random", "easy", "hard", "easy2hard"}
+    if method not in valid_methods:
+        raise ValueError(
+            f"method must be one of {sorted(valid_methods)}, got {method!r}"
+        )
+    if not 0.0 < keep_ratio <= 1.0:
+        raise ValueError("keep_ratio must be in (0, 1]")
+    if not 0.0 <= easy2hard_final_random_fraction <= 1.0:
+        raise ValueError("easy2hard_final_random_fraction must be in [0, 1]")
+    if num_epochs < 1:
+        raise ValueError("num_epochs must be positive")
+    if "cut_id" in df.columns:
+        ids = df["cut_id"].astype(str).to_numpy()
+    elif "sample_id" in df.columns:
+        ids = df["sample_id"].astype(str).to_numpy()
+    else:
+        raise ValueError("Metadata must contain cut_id or sample_id")
+    if len(ids) == 0:
+        raise ValueError("Cannot select from an empty metadata table")
+    if len(set(ids.tolist())) != len(ids):
+        raise ValueError("Training metadata contains duplicate sample IDs")
+
+    n = len(ids)
+    keep_count = n if keep_ratio >= 1.0 else max(1, int(round(n * keep_ratio)))
+    rng = np.random.default_rng(seed + (0 if method == "static" else epoch))
+
+    if method == "none" or keep_count == n:
+        return ids.tolist(), {
+            "method": method,
+            "keep_ratio": keep_ratio,
+            "selected": n,
+            "available": n,
+            "score_selected": 0,
+            "random_selected": n,
+            "epsilon": None,
+        }
+
+    if method in {"static", "random"}:
+        indices = np.sort(rng.choice(n, size=keep_count, replace=False))
+        return ids[indices].tolist(), {
+            "method": method,
+            "keep_ratio": keep_ratio,
+            "selected": int(len(indices)),
+            "available": n,
+            "score_selected": 0,
+            "random_selected": int(len(indices)),
+            "epsilon": None,
+        }
+
+    scores = loss_scores or {}
+    finite_scores = {
+        str(sample_id): float(score)
+        for sample_id, score in scores.items()
+        if np.isfinite(score)
+    }
+    scored_indices = [
+        i for i, sample_id in enumerate(ids) if sample_id in finite_scores
+    ]
+    unscored_indices = [
+        i for i, sample_id in enumerate(ids) if sample_id not in finite_scores
+    ]
+
+    # Randomly permute ties deterministically so ties do not always favor the
+    # same manifest order. The actual score remains the primary sort key.
+    scored_permutation = rng.permutation(scored_indices).tolist()
+    descending = method in {"hard", "easy2hard"}
+    ordered_scored = sorted(
+        scored_permutation,
+        key=lambda i: finite_scores[ids[i]],
+        reverse=descending,
+    )
+
+    if method in {"easy", "hard"}:
+        scored_count = min(keep_count, len(ordered_scored))
+        chosen = ordered_scored[:scored_count]
+        random_count = keep_count - scored_count
+        if random_count:
+            chosen_set = set(chosen)
+            remaining = [i for i in range(n) if i not in chosen_set]
+            fallback = rng.choice(remaining, size=random_count, replace=False).tolist()
+            chosen.extend(int(i) for i in fallback)
+        epsilon = None
+        score_count = scored_count
+
+    else:  # easy2hard
+        pruning_epochs = max(1, num_epochs - schedule_start_epoch)
+        pruning_epoch = max(0, epoch - schedule_start_epoch)
+        progress = pruning_epoch / max(1, pruning_epochs - 1)
+        epsilon = 1.0 - (1.0 - easy2hard_final_random_fraction) * progress
+        epsilon = float(np.clip(epsilon, easy2hard_final_random_fraction, 1.0))
+        random_count = min(keep_count, int(round(epsilon * keep_count)))
+        score_count = keep_count - random_count
+        score_count = min(score_count, len(ordered_scored))
+        chosen = ordered_scored[:score_count]
+        random_count = keep_count - len(chosen)
+        chosen_set = set(chosen)
+        remaining = [i for i in range(n) if i not in chosen_set]
+        if random_count:
+            fallback = rng.choice(remaining, size=random_count, replace=False).tolist()
+            chosen.extend(int(i) for i in fallback)
+
+    selected = ids[np.asarray(chosen, dtype=np.int64)].tolist()
+    if len(selected) != keep_count or len(set(selected)) != keep_count:
+        raise RuntimeError(
+            f"DDP selection produced {len(selected)} unique IDs; expected {keep_count}"
+        )
+    return selected, {
+        "method": method,
+        "keep_ratio": keep_ratio,
+        "selected": len(selected),
+        "available": n,
+        "scored_available": len(scored_indices),
+        "unscored_available": len(unscored_indices),
+        "score_selected": int(score_count),
+        "random_selected": int(keep_count - score_count),
+        "epsilon": epsilon,
+    }
