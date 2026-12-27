@@ -830,31 +830,62 @@ def run_requested_audio_metrics(
     tensorboard_step: int,
 ) -> None:
     """Run each requested audio-level diagnostic split on all DDP ranks."""
-    for split_name, loader in loaders.items():
-        evaluate_audio_level(
-            model=model,
-            loader=loader,
-            graph_compiler=graph_compiler,
-            sp=sp,
-            device=device,
-            split_name=split_name,
-            phase=phase,
-            output_dir=args.exp_dir / "audio_metrics",
-            rank=rank,
-            world_size=world_size,
-            subsampling_factor=args.subsampling_factor,
-            output_beam=args.output_beam,
-            amp_enabled=amp_enabled,
-            amp_dtype=amp_dtype,
-            compute_probability=args.audio_metric_probability,
-            compute_ctc_loss=args.audio_metric_ctc_loss,
-            compute_wer=args.audio_metric_wer,
-            probability_top_k=args.audio_probability_top_k,
-            save_per_utterance=args.audio_metrics_save_per_utterance,
-            normalize_metric_text=args.normalize_metric_text,
-            tensorboard_writer=writer,
-            tensorboard_step=tensorboard_step,
-        )
+    py_state = random.getstate()
+    np_state = np.random.get_state()
+    with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+        for split_name, loader in loaders.items():
+            evaluate_audio_level(
+                model=model,
+                loader=loader,
+                graph_compiler=graph_compiler,
+                sp=sp,
+                device=device,
+                split_name=split_name,
+                phase=phase,
+                output_dir=args.exp_dir / "audio_metrics",
+                rank=rank,
+                world_size=world_size,
+                subsampling_factor=args.subsampling_factor,
+                output_beam=args.output_beam,
+                amp_enabled=amp_enabled,
+                amp_dtype=amp_dtype,
+                compute_probability=args.audio_metric_probability,
+                compute_ctc_loss=args.audio_metric_ctc_loss,
+                compute_wer=args.audio_metric_wer,
+                probability_top_k=args.audio_probability_top_k,
+                save_per_utterance=args.audio_metrics_save_per_utterance,
+                normalize_metric_text=args.normalize_metric_text,
+                tensorboard_writer=writer,
+                tensorboard_step=tensorboard_step,
+            )
+    random.setstate(py_state)
+    np.random.set_state(np_state)
+
+    # for split_name, loader in loaders.items():
+    #     evaluate_audio_level(
+    #         model=model,
+    #         loader=loader,
+    #         graph_compiler=graph_compiler,
+    #         sp=sp,
+    #         device=device,
+    #         split_name=split_name,
+    #         phase=phase,
+    #         output_dir=args.exp_dir / "audio_metrics",
+    #         rank=rank,
+    #         world_size=world_size,
+    #         subsampling_factor=args.subsampling_factor,
+    #         output_beam=args.output_beam,
+    #         amp_enabled=amp_enabled,
+    #         amp_dtype=amp_dtype,
+    #         compute_probability=args.audio_metric_probability,
+    #         compute_ctc_loss=args.audio_metric_ctc_loss,
+    #         compute_wer=args.audio_metric_wer,
+    #         probability_top_k=args.audio_probability_top_k,
+    #         save_per_utterance=args.audio_metrics_save_per_utterance,
+    #         normalize_metric_text=args.normalize_metric_text,
+    #         tensorboard_writer=writer,
+    #         tensorboard_step=tensorboard_step,
+    #     )
 
 
 def update_ddp_loss_score_table(
@@ -1562,11 +1593,12 @@ def main() -> None:
 
         # The first full-data epoch creates the initial score table. Thereafter,
         # score updates follow --ddp-score-update-every-epochs (default: every epoch).
+        score_warmup_collect_start = max(0, args.ddp_score_warmup_epochs - 3)
         collect_this_epoch = score_based_ddp and (
-            epoch == args.ddp_score_warmup_epochs - 1
-            or (
-                epoch >= args.ddp_score_warmup_epochs
-                and (epoch - args.ddp_score_warmup_epochs + 1)
+            epoch >= score_warmup_collect_start
+            and (
+                epoch < args.ddp_score_warmup_epochs
+                or (epoch - args.ddp_score_warmup_epochs + 1)
                 % args.ddp_score_update_every_epochs
                 == 0
             )
