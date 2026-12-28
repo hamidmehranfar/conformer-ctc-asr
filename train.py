@@ -1246,6 +1246,7 @@ def main() -> None:
     )
     model = build_model(args, sp.get_piece_size()).to(device)
     if world_size > 1:
+        model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
         model = DDP(model, device_ids=[local_rank], find_unused_parameters=False)
 
     optimizer = torch.optim.AdamW(
