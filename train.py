@@ -63,12 +63,6 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--num-epochs", type=int, default=20)
     parser.add_argument("--start-epoch", type=int, default=0)
     parser.add_argument(
-        "--stop-after-epoch",
-        type=int,
-        default=-1,
-        help="Optional early stop epoch index for stability tests without distorting the LR schedule.",
-    )
-    parser.add_argument(
         "--save-checkpoint-every-epochs",
         type=int,
         default=1,
@@ -1917,9 +1911,6 @@ def main() -> None:
                 invocation_elapsed_seconds=time.perf_counter() - run_start_time,
                 last_completed_epoch=epoch,
             )
-
-        if args.stop_after_epoch >= 0 and epoch >= args.stop_after_epoch:
-            break
 
     if world_size > 1:
         dist.barrier()
